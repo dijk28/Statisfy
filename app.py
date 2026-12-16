@@ -193,16 +193,12 @@ def render_tree_graphviz(branches, odd, target_doubles):
             if idx == 0:
                 if b["parent"] is not None:
                     parent_step_node = f"b{b['parent']}_s1"
-                    lines.append(f'  {parent_step_node} -> {node_id} [label=" -€{s[\"inzet\"]:.0f} afgeroomd", style="dashed", color="#2ECC71", fontcolor="#2ECC71"];')
+                    lines.append(f'  {parent_step_node} -> {node_id} [label=" -€{s["inzet"]:.0f} afgeroomd", style="dashed", color="#2ECC71", fontcolor="#2ECC71"];')
                 else:
-                    lines.append(f'  start_root [label="Start\\n€{b[\"start_stake\"]:.2f}", shape=ellipse, fillcolor="#1F2937", color="#2ECC71"];')
+                    lines.append(f'  start_root [label="Start\\n€{b["start_stake"]:.2f}", shape=ellipse, fillcolor="#1F2937", color="#2ECC71"];')
                     lines.append(f'  start_root -> {node_id} [label=" odd {odd:.2f}"];')
             else:
                 lines.append(f'  {prev_node} -> {node_id} [label=" verdubbeling"];')
-
-            if s["nieuwe_tak_id"] is not None:
-                # Pijl wordt bij stap 1 van de nieuwe tak getrokken
-                pass
 
             prev_node = node_id
 
