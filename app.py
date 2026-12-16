@@ -98,18 +98,12 @@ if "analyzed_league" not in st.session_state:
 
 # --- HULPFUNCTIE VOOR +- X2 PICKS & DUBBEL-COMBINATIES ---
 def get_x2_candidates(shortlist, min_odd=1.75, max_odd=2.35):
-    """
-    Zoekt kandidaten rond +- x2:
-    1) Losse picks met Fair Odd binnen [min_odd, max_odd]
-    2) Dubbels (2 verschillende wedstrijden gecombineerd) met Fair Odd binnen [min_odd, max_odd]
-    """
     candidates = []
     if not shortlist:
         return candidates
 
     df_s = pd.DataFrame(shortlist).sort_values(by="Prob_Val", ascending=False).reset_index(drop=True)
 
-    # 1. Losse picks rond +- x2
     for _, r in df_s.iterrows():
         odd_val = float(r["Fair Odd"])
         if min_odd <= odd_val <= max_odd:
@@ -118,10 +112,9 @@ def get_x2_candidates(shortlist, min_odd=1.75, max_odd=2.35):
                 "Wedstrijd": r["Wedstrijd"],
                 "Pick": r["Categorie"],
                 "Kans": int(round(float(r["Prob_Val"]) * 100)),
-                "Fair Odd": round(odd_val, 2)
+                "Odd": round(odd_val, 2)
             })
 
-    # 2. Dubbels uit verschillende wedstrijden combineren richting +- x2
     top_pool = df_s.head(18).to_dict("records")
     for r1, r2 in combinations(top_pool, 2):
         if r1["Wedstrijd"] == r2["Wedstrijd"]:
@@ -130,24 +123,39 @@ def get_x2_candidates(shortlist, min_odd=1.75, max_odd=2.35):
         if min_odd <= combo_odd <= max_odd:
             combo_prob = float(r1["Prob_Val"]) * float(r2["Prob_Val"])
             candidates.append({
-                "Type": "Combo (2 picks)",
-                "Wedstrijd": f"{r1['Wedstrijd']}  +  {r2['Wedstrijd']}",
-                "Pick": f"{r1['Categorie']}  +  {r2['Categorie']}",
+                "Type": "Combo (2)",
+                "Wedstrijd": f"{r1['Wedstrijd']} + {r2['Wedstrijd']}",
+                "Pick": f"{r1['Categorie']} + {r2['Categorie']}",
                 "Kans": int(round(combo_prob * 100)),
-                "Fair Odd": round(combo_odd, 2)
+                "Odd": round(combo_odd, 2)
             })
 
-    # Sorteer op hoogste kans, daarna dichtst bij 2.00
-    candidates.sort(key=lambda x: (-x["Kans"], abs(x["Fair Odd"] - 2.00)))
+    candidates.sort(key=lambda x: (-x["Kans"], abs(x["Odd"] - 2.00)))
     return candidates
 
-# --- HULPFUNCTIE VOOR VERTAKKENDE STAMBOOM (TOT 6X VERDUBBELD) ---
-def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold=40.0, skim_amount=20.0, max_branches=8):
+# --- HULPFUNCTIE VOOR VERTAKKENDE STAMBOOM MET SWEETSPOT-AFROOM ---
+def build_branching_tree_with_picks(
+    step_picks,
+    base_stake=20.0,
+    skim_threshold=40.0,
+    skim_amount=20.0,
+    skim_mode="Sweetspot (1x na stap 1 + 1x na stap 3)",
+    max_branches=6
+):
+    """
+    Bouwt de stamboom op basis van de gekozen afroom-strategie:
+    - '1x na stap 1 (Inleg veilig)': roomt alleen af na stap 1, rolt stap 2 t/m 6 maximaal door.
+    - 'Sweetspot (1x na stap 1 + 1x na stap 3)': stelt inleg veilig op stap 1 en zaait op stap 3 nog 1 extra tak.
+    - 'Elke stap (indien >= grens)': roomt elke keer af zodra uitbetaling >= skim_threshold.
+    """
+    max_doubles = len(step_picks)
     branches = []
     queue = [{
         "id": 1,
         "label": "Tak 1",
         "parent": None,
+        "parent_step": None,
+        "start_pick_idx": 0,
         "start_stake": base_stake,
         "current_stake": base_stake,
         "doubles_achieved": 0,
@@ -160,14 +168,39 @@ def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold
         b = queue.pop(0)
         stake = b["current_stake"]
         doubles = b["doubles_achieved"]
+        start_idx = b["start_pick_idx"]
 
-        while doubles < max_doubles:
+        # Een zijtak loopt mee tot het einde van de beschikbare picks
+        remaining_steps = max_doubles - start_idx
+
+        while doubles < remaining_steps:
             step_num = doubles + 1
-            payout = round(stake * odd, 2)
+            pick_idx = start_idx + doubles
+            pick_info = step_picks[pick_idx]
+            step_odd = float(pick_info["Odd"])
+            pick_num = int(pick_info["Pick #"])
+
+            payout = round(stake * step_odd, 2)
             skimmed_now = 0.0
             spawned_id = None
 
-            if payout >= skim_threshold and (payout - skim_amount) >= base_stake and (len(branches) + len(queue) + 1) <= max_branches:
+            # Bepaal of op deze stap afgeroomd mag worden volgens de gekozen modus
+            if skim_mode == "1x na stap 1 (Inleg veilig)":
+                should_skim = (step_num == 1)
+            elif skim_mode == "Sweetspot (1x na stap 1 + 1x na stap 3)":
+                should_skim = (step_num in [1, 3])
+            else:
+                should_skim = True
+
+            can_spawn = (
+                should_skim
+                and payout >= skim_threshold
+                and (payout - skim_amount) >= base_stake
+                and (pick_idx + 1) < max_doubles
+                and (len(branches) + len(queue) + 1) <= max_branches
+            )
+
+            if can_spawn:
                 skimmed_now = skim_amount
                 stake = round(payout - skimmed_now, 2)
                 b["skimmed_total"] = round(b["skimmed_total"] + skimmed_now, 2)
@@ -176,6 +209,8 @@ def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold
                     "id": spawned_id,
                     "label": f"Tak {spawned_id}",
                     "parent": b["id"],
+                    "parent_step": step_num,
+                    "start_pick_idx": pick_idx + 1,
                     "start_stake": base_stake,
                     "current_stake": base_stake,
                     "doubles_achieved": 0,
@@ -191,8 +226,9 @@ def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold
             b["current_stake"] = stake
             b["steps"].append({
                 "stap": step_num,
-                "inzet": round(payout / odd, 2),
-                "odd": odd,
+                "pick_num": pick_num,
+                "inzet": round(payout / step_odd, 2),
+                "odd": step_odd,
                 "uitbetaling": payout,
                 "afgeroomd": skimmed_now,
                 "nieuwe_tak_id": spawned_id,
@@ -203,7 +239,7 @@ def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold
 
     return branches
 
-def render_tree_graphviz(branches, odd, target_doubles):
+def render_tree_graphviz_with_picks(branches, target_doubles):
     lines = [
         "digraph Stamboom {",
         "  rankdir=LR;",
@@ -217,25 +253,36 @@ def render_tree_graphviz(branches, odd, target_doubles):
         prev_node = None
         for idx, s in enumerate(b["steps"]):
             node_id = f"b{bid}_s{s['stap']}"
-            is_final = (s["stap"] == target_doubles)
+            is_final = (idx == len(b["steps"]) - 1)
             fill = "#1B4332" if is_final else "#161B22"
             border = "#2ECC71" if is_final else "#3498DB"
             label_txt = (
-                f"Tak {bid} | Stap {s['stap']}/{target_doubles}\\n"
-                f"Inzet €{s['inzet']:.2f} -> €{s['uitbetaling']:.2f}\\n"
+                f"Tak {bid} | Pick #{s['pick_num']}\\n"
+                f"Inzet €{s['inzet']:.2f} x {s['odd']:.2f} = €{s['uitbetaling']:.2f}\\n"
                 f"Door: €{s['rest_inzet']:.2f}"
             )
             lines.append(f'  {node_id} [label="{label_txt}", fillcolor="{fill}", color="{border}"];')
 
             if idx == 0:
                 if b["parent"] is not None:
-                    parent_step_node = f"b{b['parent']}_s1"
-                    lines.append(f'  {parent_step_node} -> {node_id} [label=" -€{s["inzet"]:.0f} afgeroomd", style="dashed", color="#2ECC71", fontcolor="#2ECC71"];')
+                    parent_step_node = f"b{b['parent']}_s{b['parent_step']}"
+                    lines.append(
+                        f'  {parent_step_node} -> {node_id} '
+                        f'[label=" -€{s["inzet"]:.0f} afgeroomd -> Pick #{s["pick_num"]} @ {s["odd"]:.2f}", '
+                        f'style="dashed", color="#2ECC71", fontcolor="#2ECC71"];'
+                    )
                 else:
-                    lines.append(f'  start_root [label="Start\\n€{b["start_stake"]:.2f}", shape=ellipse, fillcolor="#1F2937", color="#2ECC71"];')
-                    lines.append(f'  start_root -> {node_id} [label=" odd {odd:.2f}"];')
+                    lines.append(
+                        f'  start_root [label="Start\\n€{b["start_stake"]:.2f}", '
+                        f'shape=ellipse, fillcolor="#1F2937", color="#2ECC71"];'
+                    )
+                    lines.append(
+                        f'  start_root -> {node_id} [label=" Pick #{s["pick_num"]} @ {s["odd"]:.2f}"];'
+                    )
             else:
-                lines.append(f'  {prev_node} -> {node_id} [label=" x{odd:.2f}"];')
+                lines.append(
+                    f'  {prev_node} -> {node_id} [label=" Pick #{s["pick_num"]} @ {s["odd"]:.2f}"];'
+                )
 
             prev_node = node_id
 
@@ -647,7 +694,7 @@ else:
             st.info("Nog niet genoeg historische data beschikbaar om te evalueren. Start eerst een analyse.")
 
     with tab3:
-        st.header("🌳 Stamboom & +- x2 Picks / Combo's (Tot 6x Verdubbeld)")
+        st.header("🌳 Stamboom & Genummerde +- x2 Picks")
 
         c1, c2, c3, c4 = st.columns(4)
         base_stake = c1.number_input("Basisinzet (€)", min_value=5.0, max_value=500.0, value=20.0, step=5.0)
@@ -655,48 +702,74 @@ else:
         skim_amount = c3.number_input("Afroombedrag nieuwe tak (€)", min_value=5.0, max_value=500.0, value=20.0, step=5.0)
         target_doubles = c4.slider("Aantal verdubbelingen", min_value=2, max_value=6, value=6)
 
-        r1, r2 = st.columns(2)
-        min_x2_odd = r1.number_input("Min. odd voor +- x2", min_value=1.20, max_value=3.00, value=1.75, step=0.05)
-        max_x2_odd = r2.number_input("Max. odd voor +- x2", min_value=1.50, max_value=4.00, value=2.35, step=0.05)
+        r1, r2, r3 = st.columns([2, 1, 1])
+        skim_mode = r1.selectbox(
+            "Afroom-strategie (Sweetspot)",
+            [
+                "Sweetspot (1x na stap 1 + 1x na stap 3)",
+                "1x na stap 1 (Inleg veilig)",
+                "Elke stap (indien >= grens)"
+            ]
+        )
+        min_x2_odd = r2.number_input("Min. odd +- x2", min_value=1.20, max_value=3.00, value=1.75, step=0.05)
+        max_x2_odd = r3.number_input("Max. odd +- x2", min_value=1.50, max_value=4.00, value=2.35, step=0.05)
 
         shortlist_for_tree = st.session_state.master_shortlist if (
             st.session_state.analyzed_league == selected_league_name and st.session_state.master_shortlist
         ) else []
 
         st.markdown("---")
-        st.subheader("📋 Genummerde Uitgekozen Picks & +- x2 Combinaties")
+        st.subheader("📋 Genummerde Picks (Bewerkbaar per stap)")
 
         x2_candidates = get_x2_candidates(shortlist_for_tree, min_odd=min_x2_odd, max_odd=max_x2_odd)
 
-        if x2_candidates:
-            numbered_rows = []
-            for i, cand in enumerate(x2_candidates[:target_doubles]):
-                numbered_rows.append({
+        initial_pick_rows = []
+        for i in range(target_doubles):
+            if i < len(x2_candidates):
+                cand = x2_candidates[i]
+                initial_pick_rows.append({
                     "Pick #": i + 1,
-                    "Stap": f"Verdubbeling {i + 1}",
                     "Vorm": cand["Type"],
                     "Wedstrijd(en)": cand["Wedstrijd"],
                     "Pick(s)": cand["Pick"],
                     "Kans": f"{cand['Kans']}%",
-                    "Fair Odd": cand["Fair Odd"]
+                    "Odd": float(cand["Odd"])
                 })
-            df_numbered = pd.DataFrame(numbered_rows)
-            st.dataframe(df_numbered, use_container_width=True, hide_index=True)
-            avg_odd = round(float(df_numbered["Fair Odd"].mean()), 2)
-            selected_odd = st.number_input(
-                "Odd voor stamboom-simulatie (gemiddelde van bovenstaande +- x2 keuzes)",
-                min_value=1.10, max_value=10.0, value=max(1.10, min(10.0, avg_odd)), step=0.05
-            )
-        else:
-            st.info("Geen losse picks of 2-pick combinaties binnen dit +- x2 bereik gevonden (start links een analyse of verruim het odd-bereik hierboven). Simulatie draait op standaard verdubbelaar-odd.")
-            selected_odd = st.number_input("Odd voor stamboom-simulatie", min_value=1.10, max_value=10.0, value=2.00, step=0.05)
+            else:
+                initial_pick_rows.append({
+                    "Pick #": i + 1,
+                    "Vorm": "Standaard x2",
+                    "Wedstrijd(en)": f"Stap {i + 1} (geen shortlist-kandidaat)",
+                    "Pick(s)": "Verdubbelaar",
+                    "Kans": "50%",
+                    "Odd": 2.00
+                })
 
-        branches = build_branching_tree(
+        df_picks_input = pd.DataFrame(initial_pick_rows)
+        edited_picks_df = st.data_editor(
+            df_picks_input,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["Pick #", "Vorm", "Wedstrijd(en)", "Pick(s)", "Kans"],
+            column_config={
+                "Odd": st.column_config.NumberColumn(
+                    "Odd (bijgewerkt)",
+                    min_value=1.10,
+                    max_value=10.00,
+                    step=0.05,
+                    format="%.2f"
+                )
+            }
+        )
+
+        step_picks_list = edited_picks_df.to_dict("records")
+
+        branches = build_branching_tree_with_picks(
+            step_picks=step_picks_list,
             base_stake=base_stake,
-            odd=selected_odd,
-            max_doubles=target_doubles,
             skim_threshold=skim_threshold,
             skim_amount=skim_amount,
+            skim_mode=skim_mode,
             max_branches=6
         )
 
@@ -709,6 +782,6 @@ else:
         m3.metric("Totaal Afgeroomd", f"€{total_skimmed:.2f}")
 
         st.markdown("---")
-        st.subheader("🌿 Visuele Stamboom")
-        dot_source = render_tree_graphviz(branches, selected_odd, target_doubles)
+        st.subheader("🌿 Visuele Stamboom met Pick-Nummers & Odds")
+        dot_source = render_tree_graphviz_with_picks(branches, target_doubles)
         st.graphviz_chart(dot_source, use_container_width=True)
