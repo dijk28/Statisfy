@@ -4,6 +4,7 @@ import pandas as pd
 import numpy as np
 from scipy.stats import poisson
 import time
+from itertools import combinations
 
 # Pagina configuratie
 st.set_page_config(
@@ -95,16 +96,53 @@ if "league_top_players" not in st.session_state:
 if "analyzed_league" not in st.session_state:
     st.session_state.analyzed_league = None
 
+# --- HULPFUNCTIE VOOR +- X2 PICKS & DUBBEL-COMBINATIES ---
+def get_x2_candidates(shortlist, min_odd=1.75, max_odd=2.35):
+    """
+    Zoekt kandidaten rond +- x2:
+    1) Losse picks met Fair Odd binnen [min_odd, max_odd]
+    2) Dubbels (2 verschillende wedstrijden gecombineerd) met Fair Odd binnen [min_odd, max_odd]
+    """
+    candidates = []
+    if not shortlist:
+        return candidates
+
+    df_s = pd.DataFrame(shortlist).sort_values(by="Prob_Val", ascending=False).reset_index(drop=True)
+
+    # 1. Losse picks rond +- x2
+    for _, r in df_s.iterrows():
+        odd_val = float(r["Fair Odd"])
+        if min_odd <= odd_val <= max_odd:
+            candidates.append({
+                "Type": "Single",
+                "Wedstrijd": r["Wedstrijd"],
+                "Pick": r["Categorie"],
+                "Kans": int(round(float(r["Prob_Val"]) * 100)),
+                "Fair Odd": round(odd_val, 2)
+            })
+
+    # 2. Dubbels uit verschillende wedstrijden combineren richting +- x2
+    top_pool = df_s.head(18).to_dict("records")
+    for r1, r2 in combinations(top_pool, 2):
+        if r1["Wedstrijd"] == r2["Wedstrijd"]:
+            continue
+        combo_odd = float(r1["Fair Odd"]) * float(r2["Fair Odd"])
+        if min_odd <= combo_odd <= max_odd:
+            combo_prob = float(r1["Prob_Val"]) * float(r2["Prob_Val"])
+            candidates.append({
+                "Type": "Combo (2 picks)",
+                "Wedstrijd": f"{r1['Wedstrijd']}  +  {r2['Wedstrijd']}",
+                "Pick": f"{r1['Categorie']}  +  {r2['Categorie']}",
+                "Kans": int(round(combo_prob * 100)),
+                "Fair Odd": round(combo_odd, 2)
+            })
+
+    # Sorteer op hoogste kans, daarna dichtst bij 2.00
+    candidates.sort(key=lambda x: (-x["Kans"], abs(x["Fair Odd"] - 2.00)))
+    return candidates
+
 # --- HULPFUNCTIE VOOR VERTAKKENDE STAMBOOM (TOT 6X VERDUBBELD) ---
 def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold=40.0, skim_amount=20.0, max_branches=8):
-    """
-    Bouwt een vertakkende stamboom waarbij:
-    - Elke tak start met `base_stake` (standaard €20).
-    - Bij winst op `odd` groeit de tak.
-    - Zodra de uitbetaling >= `skim_threshold` bereikt (bijv. €40), wordt `skim_amount` (€20) afgeroomd
-      en vormt dat een nieuwe zijtak (nieuwe €20-start).
-    - Elke tak groeit door tot `max_doubles` (standaard 6) verdubbelingen.
-    """
     branches = []
     queue = [{
         "id": 1,
@@ -166,7 +204,6 @@ def build_branching_tree(base_stake=20.0, odd=2.0, max_doubles=6, skim_threshold
     return branches
 
 def render_tree_graphviz(branches, odd, target_doubles):
-    """Genereert een visuele stamboom in Graphviz DOT-formaat."""
     lines = [
         "digraph Stamboom {",
         "  rankdir=LR;",
@@ -198,7 +235,7 @@ def render_tree_graphviz(branches, odd, target_doubles):
                     lines.append(f'  start_root [label="Start\\n€{b["start_stake"]:.2f}", shape=ellipse, fillcolor="#1F2937", color="#2ECC71"];')
                     lines.append(f'  start_root -> {node_id} [label=" odd {odd:.2f}"];')
             else:
-                lines.append(f'  {prev_node} -> {node_id} [label=" verdubbeling"];')
+                lines.append(f'  {prev_node} -> {node_id} [label=" x{odd:.2f}"];')
 
             prev_node = node_id
 
@@ -610,7 +647,7 @@ else:
             st.info("Nog niet genoeg historische data beschikbaar om te evalueren. Start eerst een analyse.")
 
     with tab3:
-        st.header("🌳 Stamboom & Genummerde Picks (Tot 6x Verdubbeld)")
+        st.header("🌳 Stamboom & +- x2 Picks / Combo's (Tot 6x Verdubbeld)")
 
         c1, c2, c3, c4 = st.columns(4)
         base_stake = c1.number_input("Basisinzet (€)", min_value=5.0, max_value=500.0, value=20.0, step=5.0)
@@ -618,32 +655,40 @@ else:
         skim_amount = c3.number_input("Afroombedrag nieuwe tak (€)", min_value=5.0, max_value=500.0, value=20.0, step=5.0)
         target_doubles = c4.slider("Aantal verdubbelingen", min_value=2, max_value=6, value=6)
 
+        r1, r2 = st.columns(2)
+        min_x2_odd = r1.number_input("Min. odd voor +- x2", min_value=1.20, max_value=3.00, value=1.75, step=0.05)
+        max_x2_odd = r2.number_input("Max. odd voor +- x2", min_value=1.50, max_value=4.00, value=2.35, step=0.05)
+
         shortlist_for_tree = st.session_state.master_shortlist if (
             st.session_state.analyzed_league == selected_league_name and st.session_state.master_shortlist
         ) else []
 
         st.markdown("---")
-        st.subheader("📋 Genummerde Uitgekozen Picks")
+        st.subheader("📋 Genummerde Uitgekozen Picks & +- x2 Combinaties")
 
-        if shortlist_for_tree:
-            df_p = pd.DataFrame(shortlist_for_tree).sort_values(by="Prob_Val", ascending=False).head(target_doubles).reset_index(drop=True)
+        x2_candidates = get_x2_candidates(shortlist_for_tree, min_odd=min_x2_odd, max_odd=max_x2_odd)
+
+        if x2_candidates:
             numbered_rows = []
-            for i, row in df_p.iterrows():
+            for i, cand in enumerate(x2_candidates[:target_doubles]):
                 numbered_rows.append({
                     "Pick #": i + 1,
                     "Stap": f"Verdubbeling {i + 1}",
-                    "Wedstrijd": row["Wedstrijd"],
-                    "Pick": row["Categorie"],
-                    "Modelkans": f"{int(row['Prob_Val']*100)}%",
-                    "Fair Odd": row["Fair Odd"]
+                    "Vorm": cand["Type"],
+                    "Wedstrijd(en)": cand["Wedstrijd"],
+                    "Pick(s)": cand["Pick"],
+                    "Kans": f"{cand['Kans']}%",
+                    "Fair Odd": cand["Fair Odd"]
                 })
             df_numbered = pd.DataFrame(numbered_rows)
             st.dataframe(df_numbered, use_container_width=True, hide_index=True)
-            selected_odd = float(df_numbered.iloc[0]["Fair Odd"])
-            col_o1, col_o2 = st.columns([2, 1])
-            selected_odd = col_o1.number_input("Odd voor stamboom-simulatie", min_value=1.10, max_value=10.0, value=max(1.10, min(10.0, round(selected_odd, 2))), step=0.05)
+            avg_odd = round(float(df_numbered["Fair Odd"].mean()), 2)
+            selected_odd = st.number_input(
+                "Odd voor stamboom-simulatie (gemiddelde van bovenstaande +- x2 keuzes)",
+                min_value=1.10, max_value=10.0, value=max(1.10, min(10.0, avg_odd)), step=0.05
+            )
         else:
-            st.info("Geen shortlist geladen voor deze competitie. Start links een analyse voor live picks; hieronder zie je de boom met standaard verdubbelaar-odd.")
+            st.info("Geen losse picks of 2-pick combinaties binnen dit +- x2 bereik gevonden (start links een analyse of verruim het odd-bereik hierboven). Simulatie draait op standaard verdubbelaar-odd.")
             selected_odd = st.number_input("Odd voor stamboom-simulatie", min_value=1.10, max_value=10.0, value=2.00, step=0.05)
 
         branches = build_branching_tree(
