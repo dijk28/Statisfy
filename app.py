@@ -67,24 +67,27 @@ st.markdown("---")
 # --- ZIJBALK ---
 st.sidebar.header("⚙️ Instellingen")
 api_key_input = st.sidebar.text_input("Football-Data.org API Key", type="password", value="ccd41811b56d4cf6bb944d2a5d5286f7")
+apifootball_key_input = st.sidebar.text_input("API-Football Key (Schoten)", type="password", value="")
+apifootball_season = st.sidebar.selectbox("Seizoen (API-Football)", [2026, 2025, 2024], index=0)
 
 LEAGUES = {
-    "Premier League": "PL",
-    "Championship": "ELC",
-    "Eredivisie": "DED",
-    "Bundesliga 1": "BL1",
-    "Bundesliga 2": "BL2",
-    "La Liga": "PD",
-    "Serie A": "SA",
-    "Swiss Super League": "SSL",
-    "Champions League": "CL",
-    "Europa League": "EL"
+    "Premier League": {"fd": "PL", "af": 39},
+    "Championship": {"fd": "ELC", "af": 40},
+    "Eredivisie": {"fd": "DED", "af": 88},
+    "Bundesliga 1": {"fd": "BL1", "af": 78},
+    "Bundesliga 2": {"fd": "BL2", "af": 79},
+    "La Liga": {"fd": "PD", "af": 140},
+    "Serie A": {"fd": "SA", "af": 135},
+    "Swiss Super League": {"fd": "SSL", "af": 207},
+    "Champions League": {"fd": "CL", "af": 2},
+    "Europa League": {"fd": "EL", "af": 3}
 }
 
 st.sidebar.markdown("---")
 st.sidebar.subheader("🎯 Selecteer Competitie")
 selected_league_name = st.sidebar.selectbox("Kies competitie", list(LEAGUES.keys()))
-league_code = LEAGUES[selected_league_name]
+league_code = LEAGUES[selected_league_name]["fd"]
+apifootball_league_id = LEAGUES[selected_league_name]["af"]
 
 # --- SESSION STATE INITIALISATIE ---
 if "master_shortlist" not in st.session_state:
@@ -95,6 +98,82 @@ if "league_top_players" not in st.session_state:
     st.session_state.league_top_players = {}
 if "analyzed_league" not in st.session_state:
     st.session_state.analyzed_league = None
+if "player_shots_cache" not in st.session_state:
+    st.session_state.player_shots_cache = {}
+
+# --- CACHED API-FOOTBALL FUNCTIE (24 UUR CACHE) ---
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_apifootball_player_shots(league_id, season, api_football_key, max_pages=2):
+    """
+    Haalt spelerstatistieken (schoten & schoten op doel) op via API-Football v3
+    met 24 uur caching (ttl=86400) om de dagelijkse gratis quota te sparen.
+    """
+    if not api_football_key or not league_id:
+        return {"error": "Geen API-Football key opgegeven."}
+
+    url = "https://v3.football.api-sports.io/players"
+    headers = {"x-apisports-key": api_football_key}
+    rows = []
+
+    for page in range(1, max_pages + 1):
+        params = {"league": league_id, "season": season, "page": page}
+        try:
+            resp = requests.get(url, headers=headers, params=params, timeout=12)
+            if resp.status_code != 200:
+                return {"error": f"API-Football HTTP {resp.status_code} op pagina {page}."}
+            payload = resp.json()
+            errors = payload.get("errors")
+            if errors:
+                err_msg = str(errors) if not isinstance(errors, dict) else ", ".join(f"{k}: {v}" for k, v in errors.items())
+                return {"error": f"API-Football fout: {err_msg}"}
+
+            response_items = payload.get("response", [])
+            if not response_items:
+                break
+
+            for item in response_items:
+                player_obj = item.get("player", {})
+                stats_list = item.get("statistics", [])
+                if not stats_list:
+                    continue
+                st_block = stats_list[0]
+                team_name = st_block.get("team", {}).get("name", "-")
+                games_played = st_block.get("games", {}).get("appearences") or 0
+                goals = st_block.get("goals", {}).get("total") or 0
+                assists = st_block.get("goals", {}).get("assists") or 0
+                shots_obj = st_block.get("shots", {}) or {}
+                shots_total = shots_obj.get("total") or 0
+                shots_on = shots_obj.get("on") or 0
+
+                per_match = round(shots_total / games_played, 2) if games_played > 0 else 0.0
+                on_target_per_match = round(shots_on / games_played, 2) if games_played > 0 else 0.0
+
+                rows.append({
+                    "Speler": player_obj.get("name", "Onbekend"),
+                    "Team": team_name,
+                    "Duels": int(games_played),
+                    "Goals": int(goals),
+                    "Assists": int(assists),
+                    "Schoten": int(shots_total),
+                    "Schoten op Doel": int(shots_on),
+                    "Schoten / Duel": per_match,
+                    "Op Doel / Duel": on_target_per_match
+                })
+
+            paging = payload.get("paging", {})
+            total_pages = paging.get("total", 1)
+            if page >= total_pages:
+                break
+        except Exception as exc:
+            return {"error": f"Verbindingsfout met API-Football: {exc}"}
+
+    if not rows:
+        return {"error": "Geen speler-schotdata gevonden voor deze competitie/seizoen."}
+
+    df_shots = pd.DataFrame(rows).sort_values(
+        by=["Schoten op Doel", "Schoten"], ascending=[False, False]
+    ).reset_index(drop=True)
+    return {"data": df_shots}
 
 # --- HULPFUNCTIE VOOR +- X2 PICKS & DUBBEL-COMBINATIES ---
 def get_x2_candidates(shortlist, min_odd=1.90, max_odd=2.15):
@@ -130,7 +209,6 @@ def get_x2_candidates(shortlist, min_odd=1.90, max_odd=2.15):
                 "Odd": round(combo_odd, 2)
             })
 
-    # Sweetspot-sortering: dichtst bij 2.00, daarna hoogste kans
     candidates.sort(key=lambda x: (abs(x["Odd"] - 2.00), -x["Kans"]))
     return candidates
 
@@ -146,11 +224,6 @@ def build_branching_tree_with_picks(
     failing_step_num=None,
     max_branches=6
 ):
-    """
-    Elke tak gebruikt opeenvolgende unieke picks uit `step_picks` (zodat takken gespreid spelen).
-    Als `failing_branch_id` en `failing_step_num` zijn gekozen, sterft ALLEEN die ene tak op die stap af;
-    alle overige takken (inclusief takken die daarvóór al waren afgeroomd) blijven in leven.
-    """
     branches = []
     queue = [{
         "id": 1,
@@ -172,8 +245,6 @@ def build_branching_tree_with_picks(
         b = queue.pop(0)
         stake = b["current_stake"]
         doubles = b["doubles_achieved"]
-
-        # Bepaal hoeveel stappen deze tak heeft (tot target_doubles minus het startmoment)
         branch_max_steps = max(1, target_doubles - b["start_pick_idx"])
 
         while doubles < branch_max_steps:
@@ -183,7 +254,6 @@ def build_branching_tree_with_picks(
             step_odd = float(pick_info["Odd"])
             pick_num = int(pick_info["Pick #"])
 
-            # Alleen de geselecteerde tak sterft op de gekozen stap af; de rest leeft door
             is_this_branch_failing = (
                 failing_branch_id is not None
                 and failing_step_num is not None
@@ -423,7 +493,6 @@ else:
                             raw_lam_h = max(0.5, ((h_stat["gf"] / h_stat["played"]) + (h_stat["ga"] / h_stat["played"])) / 2)
                             raw_lam_a = max(0.5, ((a_stat["gf"] / a_stat["played"]) + (a_stat["ga"] / a_stat["played"])) / 2)
 
-                            # --- BAYESIAN SHRINKAGE VOOR CL & EL ---
                             if league_code in ["CL", "EL"]:
                                 baseline_lambda = 1.35
                                 weight_h = min(1.0, h_stat["played"] / 4.0)
@@ -716,6 +785,33 @@ else:
                     st.dataframe(df_p, use_container_width=True)
         else:
             st.info("Geen topscorersdata beschikbaar.")
+
+        st.markdown("---")
+        st.header(f"🎯 Schoten & Schoten op Doel (API-Football): {selected_league_name}")
+        st.caption("Resultaten worden 24 uur gecached om het gratis daglimiet van API-Football te sparen.")
+
+        shots_cache_key = f"{apifootball_league_id}_{apifootball_season}"
+        col_btn, col_pages = st.columns([2, 1])
+        max_pages_to_fetch = col_pages.selectbox("Aantal API-pagina's (20 spelers/pagina)", [1, 2, 3], index=1)
+
+        if col_btn.button("🎯 Laad Schoten & Schoten op Doel"):
+            with st.spinner("Schoten en schoten op doel ophalen via API-Football..."):
+                result = fetch_apifootball_player_shots(
+                    league_id=apifootball_league_id,
+                    season=apifootball_season,
+                    api_football_key=apifootball_key_input.strip(),
+                    max_pages=max_pages_to_fetch
+                )
+                st.session_state.player_shots_cache[shots_cache_key] = result
+
+        cached_shots = st.session_state.player_shots_cache.get(shots_cache_key)
+        if cached_shots:
+            if "error" in cached_shots:
+                st.warning(cached_shots["error"])
+            else:
+                st.dataframe(cached_shots["data"], use_container_width=True, hide_index=True)
+        elif not apifootball_key_input.strip():
+            st.info("Vul links in de zijbalk een **API-Football Key** in en klik op **🎯 Laad Schoten & Schoten op Doel**.")
 
     with tab2:
         st.header(f"📊 Historische Evaluatie: {selected_league_name}")
