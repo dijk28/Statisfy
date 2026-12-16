@@ -68,6 +68,10 @@ st.markdown("---")
 st.sidebar.header("⚙️ Instellingen")
 api_key_input = st.sidebar.text_input("Football-Data.org API Key", type="password", value="ccd41811b56d4cf6bb944d2a5d5286f7")
 apifootball_key_input = st.sidebar.text_input("API-Football Key (Schoten)", type="password", value="")
+apifootball_provider = st.sidebar.selectbox(
+    "API-Football Provider",
+    ["API-Sports direct (api-sports.io)", "RapidAPI"]
+)
 apifootball_season = st.sidebar.selectbox("Seizoen (API-Football)", [2026, 2025, 2024], index=0)
 
 LEAGUES = {
@@ -103,16 +107,29 @@ if "player_shots_cache" not in st.session_state:
 
 # --- CACHED API-FOOTBALL FUNCTIE (24 UUR CACHE) ---
 @st.cache_data(ttl=86400, show_spinner=False)
-def fetch_apifootball_player_shots(league_id, season, api_football_key, max_pages=2):
+def fetch_apifootball_player_shots(league_id, season, api_football_key, provider, max_pages=2):
     """
     Haalt spelerstatistieken (schoten & schoten op doel) op via API-Football v3
-    met 24 uur caching (ttl=86400) om de dagelijkse gratis quota te sparen.
+    met 24 uur caching (ttl=86400) om het gratis daglimiet te sparen.
     """
-    if not api_football_key or not league_id:
-        return {"error": "Geen API-Football key opgegeven."}
+    clean_key = (api_football_key or "").strip()
+    if not clean_key:
+        return {"error": "Vul eerst links in de zijbalk bij 'API-Football Key (Schoten)' je sleutel in."}
+    if not league_id:
+        return {"error": "Geen competitie-ID beschikbaar voor API-Football."}
 
-    url = "https://v3.football.api-sports.io/players"
-    headers = {"x-apisports-key": api_football_key}
+    if provider == "RapidAPI":
+        url = "https://api-football-v1.p.rapidapi.com/v3/players"
+        headers = {
+            "x-rapidapi-key": clean_key,
+            "x-rapidapi-host": "api-football-v1.p.rapidapi.com"
+        }
+    else:
+        url = "https://v3.football.api-sports.io/players"
+        headers = {
+            "x-apisports-key": clean_key
+        }
+
     rows = []
 
     for page in range(1, max_pages + 1):
@@ -120,7 +137,7 @@ def fetch_apifootball_player_shots(league_id, season, api_football_key, max_page
         try:
             resp = requests.get(url, headers=headers, params=params, timeout=12)
             if resp.status_code != 200:
-                return {"error": f"API-Football HTTP {resp.status_code} op pagina {page}."}
+                return {"error": f"API-Football HTTP {resp.status_code} op pagina {page}: {resp.text[:180]}"}
             payload = resp.json()
             errors = payload.get("errors")
             if errors:
@@ -168,7 +185,7 @@ def fetch_apifootball_player_shots(league_id, season, api_football_key, max_page
             return {"error": f"Verbindingsfout met API-Football: {exc}"}
 
     if not rows:
-        return {"error": "Geen speler-schotdata gevonden voor deze competitie/seizoen."}
+        return {"error": f"Geen speler-schotdata gevonden voor seizoen {season} (probeer een ander seizoen in de zijbalk)."}
 
     df_shots = pd.DataFrame(rows).sort_values(
         by=["Schoten op Doel", "Schoten"], ascending=[False, False]
@@ -790,7 +807,7 @@ else:
         st.header(f"🎯 Schoten & Schoten op Doel (API-Football): {selected_league_name}")
         st.caption("Resultaten worden 24 uur gecached om het gratis daglimiet van API-Football te sparen.")
 
-        shots_cache_key = f"{apifootball_league_id}_{apifootball_season}"
+        shots_cache_key = f"{apifootball_league_id}_{apifootball_season}_{apifootball_provider}"
         col_btn, col_pages = st.columns([2, 1])
         max_pages_to_fetch = col_pages.selectbox("Aantal API-pagina's (20 spelers/pagina)", [1, 2, 3], index=1)
 
@@ -799,7 +816,8 @@ else:
                 result = fetch_apifootball_player_shots(
                     league_id=apifootball_league_id,
                     season=apifootball_season,
-                    api_football_key=apifootball_key_input.strip(),
+                    api_football_key=apifootball_key_input,
+                    provider=apifootball_provider,
                     max_pages=max_pages_to_fetch
                 )
                 st.session_state.player_shots_cache[shots_cache_key] = result
@@ -810,8 +828,8 @@ else:
                 st.warning(cached_shots["error"])
             else:
                 st.dataframe(cached_shots["data"], use_container_width=True, hide_index=True)
-        elif not apifootball_key_input.strip():
-            st.info("Vul links in de zijbalk een **API-Football Key** in en klik op **🎯 Laad Schoten & Schoten op Doel**.")
+        elif not (apifootball_key_input or "").strip():
+            st.info("Vul links in de zijbalk bij **API-Football Key (Schoten)** je sleutel in (druk daarna op **Enter**) en klik op **🎯 Laad Schoten & Schoten op Doel**.")
 
     with tab2:
         st.header(f"📊 Historische Evaluatie: {selected_league_name}")
