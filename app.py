@@ -134,22 +134,23 @@ def get_x2_candidates(shortlist, min_odd=1.90, max_odd=2.15):
     candidates.sort(key=lambda x: (abs(x["Odd"] - 2.00), -x["Kans"]))
     return candidates
 
-# --- HULPFUNCTIE VOOR VERTAKKENDE STAMBOOM MET MISLUK-SIMULATIE ---
+# --- HULPFUNCTIE VOOR VERTAKKENDE STAMBOOM WAARBIJ 1 SPECIFIEKE TAK AFSTERFT ---
 def build_branching_tree_with_picks(
     step_picks,
+    target_doubles=6,
     base_stake=20.0,
     skim_threshold=40.0,
     skim_amount=20.0,
     skim_mode="Sweetspot (1x na stap 1 + 1x na stap 3)",
-    failing_pick_num=None,
+    failing_branch_id=None,
+    failing_step_num=None,
     max_branches=6
 ):
     """
-    Bouwt de stamboom en simuleert wat er gebeurt als `failing_pick_num` (bijv. Pick #3) misgaat.
-    Een actieve inzet op een mislukte pick gaat verloren (`uitbetaling = 0.0`, `rest_inzet = 0.0`),
-    terwijl eerder afgeroomde en gestarte zijtakken doorlopen op latere picks.
+    Elke tak gebruikt opeenvolgende unieke picks uit `step_picks` (zodat takken gespreid spelen).
+    Als `failing_branch_id` en `failing_step_num` zijn gekozen, sterft ALLEEN die ene tak op die stap af;
+    alle overige takken (inclusief takken die daarvóór al waren afgeroomd) blijven in leven.
     """
-    max_doubles = len(step_picks)
     branches = []
     queue = [{
         "id": 1,
@@ -165,23 +166,32 @@ def build_branching_tree_with_picks(
         "status": "Actief"
     }]
     next_id = 2
+    next_pick_cursor = 0
 
     while queue and len(branches) < max_branches:
         b = queue.pop(0)
         stake = b["current_stake"]
         doubles = b["doubles_achieved"]
-        start_idx = b["start_pick_idx"]
-        remaining_steps = max_doubles - start_idx
 
-        while doubles < remaining_steps:
+        # Bepaal hoeveel stappen deze tak heeft (tot target_doubles minus het startmoment)
+        branch_max_steps = max(1, target_doubles - b["start_pick_idx"])
+
+        while doubles < branch_max_steps:
             step_num = doubles + 1
-            pick_idx = start_idx + doubles
-            pick_info = step_picks[pick_idx]
+            pick_info = step_picks[next_pick_cursor % len(step_picks)]
+            next_pick_cursor += 1
             step_odd = float(pick_info["Odd"])
             pick_num = int(pick_info["Pick #"])
 
-            # Check of deze specifieke pick misgaat
-            if failing_pick_num is not None and pick_num == failing_pick_num:
+            # Alleen de geselecteerde tak sterft op de gekozen stap af; de rest leeft door
+            is_this_branch_failing = (
+                failing_branch_id is not None
+                and failing_step_num is not None
+                and b["id"] == failing_branch_id
+                and step_num == failing_step_num
+            )
+
+            if is_this_branch_failing:
                 b["steps"].append({
                     "stap": step_num,
                     "pick_num": pick_num,
@@ -194,7 +204,7 @@ def build_branching_tree_with_picks(
                     "lost": True
                 })
                 stake = 0.0
-                b["status"] = f"Uitgevallen op Pick #{pick_num}"
+                b["status"] = f"Afgestorven op stap {step_num} (Pick #{pick_num})"
                 break
 
             payout = round(stake * step_odd, 2)
@@ -212,7 +222,7 @@ def build_branching_tree_with_picks(
                 should_skim
                 and payout >= skim_threshold
                 and (payout - skim_amount) >= base_stake
-                and (pick_idx + 1) < max_doubles
+                and (b["start_pick_idx"] + step_num) < target_doubles
                 and (len(branches) + len(queue) + 1) <= max_branches
             )
 
@@ -226,7 +236,7 @@ def build_branching_tree_with_picks(
                     "label": f"Tak {spawned_id}",
                     "parent": b["id"],
                     "parent_step": step_num,
-                    "start_pick_idx": pick_idx + 1,
+                    "start_pick_idx": b["start_pick_idx"] + step_num,
                     "start_stake": base_stake,
                     "current_stake": base_stake,
                     "doubles_achieved": 0,
@@ -254,12 +264,12 @@ def build_branching_tree_with_picks(
 
         b["current_stake"] = stake
         if b["status"] == "Actief":
-            b["status"] = f"Voltooid ({b['doubles_achieved']} stappen)"
+            b["status"] = f"In leven ({b['doubles_achieved']} stappen voltooid)"
         branches.append(b)
 
     return branches
 
-def render_tree_graphviz_with_picks(branches, failing_pick_num=None):
+def render_tree_graphviz_with_picks(branches):
     lines = [
         "digraph Stamboom {",
         "  rankdir=LR;",
@@ -280,15 +290,15 @@ def render_tree_graphviz_with_picks(branches, failing_pick_num=None):
                 fill = "#4A151B"
                 border = "#EF4444"
                 label_txt = (
-                    f"Tak {bid} | Pick #{s['pick_num']} MISLUKT\\n"
+                    f"Tak {bid} | Stap {s['stap']} (Pick #{s['pick_num']}) MISLUKT\\n"
                     f"Verlies: -€{s['inzet']:.2f} @ {s['odd']:.2f}\\n"
-                    f"Tak gestopt"
+                    f"Deze tak sterft af"
                 )
             else:
                 fill = "#1B4332" if is_final else "#161B22"
                 border = "#2ECC71" if is_final else "#3498DB"
                 label_txt = (
-                    f"Tak {bid} | Pick #{s['pick_num']}\\n"
+                    f"Tak {bid} | Stap {s['stap']} (Pick #{s['pick_num']})\\n"
                     f"Inzet €{s['inzet']:.2f} x {s['odd']:.2f} = €{s['uitbetaling']:.2f}\\n"
                     f"Door: €{s['rest_inzet']:.2f}"
                 )
@@ -731,7 +741,7 @@ else:
             st.info("Nog niet genoeg historische data beschikbaar om te evalueren. Start eerst een analyse.")
 
     with tab3:
-        st.header("🌳 Stamboom, Genummerde +- x2 Picks & Misluk-Simulatie")
+        st.header("🌳 Stamboom, Genummerde +- x2 Picks & Tak-Simulatie")
 
         c1, c2, c3, c4 = st.columns(4)
         base_stake = c1.number_input("Basisinzet (€)", min_value=5.0, max_value=500.0, value=20.0, step=5.0)
@@ -739,7 +749,7 @@ else:
         skim_amount = c3.number_input("Afroombedrag nieuwe tak (€)", min_value=5.0, max_value=500.0, value=20.0, step=5.0)
         target_doubles = c4.slider("Aantal verdubbelingen", min_value=2, max_value=6, value=6)
 
-        r1, r2, r3, r4 = st.columns([2, 1, 1, 1.5])
+        r1, r2, r3 = st.columns([2, 1, 1])
         skim_mode = r1.selectbox(
             "Afroom-strategie (Sweetspot)",
             [
@@ -750,23 +760,35 @@ else:
         )
         min_x2_odd = r2.number_input("Min. odd +- x2", min_value=1.20, max_value=3.00, value=1.90, step=0.05)
         max_x2_odd = r3.number_input("Max. odd +- x2", min_value=1.50, max_value=4.00, value=2.15, step=0.05)
-        fail_choice = r4.selectbox(
-            "Simuleer: welke pick gaat mis?",
-            ["Geen (alles raak)"] + [f"Pick #{k}" for k in range(1, target_doubles + 1)]
+
+        f1, f2 = st.columns(2)
+        fail_branch_choice = f1.selectbox(
+            "Simuleer: welke tak sterft af?",
+            ["Geen (alle takken blijven in leven)", "Tak 1", "Tak 2", "Tak 3", "Tak 4"]
         )
-        failing_pick_num = int(fail_choice.replace("Pick #", "")) if fail_choice.startswith("Pick #") else None
+        fail_step_choice = f2.slider(
+            "Op welke stap van die tak gaat het mis?",
+            min_value=1,
+            max_value=target_doubles,
+            value=min(4, target_doubles),
+            disabled=(fail_branch_choice == "Geen (alle takken blijven in leven)")
+        )
+
+        failing_branch_id = int(fail_branch_choice.replace("Tak ", "")) if fail_branch_choice.startswith("Tak ") else None
+        failing_step_num = fail_step_choice if failing_branch_id is not None else None
 
         shortlist_for_tree = st.session_state.master_shortlist if (
             st.session_state.analyzed_league == selected_league_name and st.session_state.master_shortlist
         ) else []
 
         st.markdown("---")
-        st.subheader("📋 Genummerde Picks (Bewerkbaar per stap)")
+        st.subheader("📋 Genummerde Picks (Gespreid over de takken)")
 
         x2_candidates = get_x2_candidates(shortlist_for_tree, min_odd=min_x2_odd, max_odd=max_x2_odd)
+        pool_size = max(target_doubles + 4, min(12, len(x2_candidates))) if x2_candidates else target_doubles
 
         initial_pick_rows = []
-        for i in range(target_doubles):
+        for i in range(pool_size):
             if i < len(x2_candidates):
                 cand = x2_candidates[i]
                 initial_pick_rows.append({
@@ -781,7 +803,7 @@ else:
                 initial_pick_rows.append({
                     "Pick #": i + 1,
                     "Vorm": "Standaard x2",
-                    "Wedstrijd(en)": f"Stap {i + 1} (geen shortlist-kandidaat)",
+                    "Wedstrijd(en)": f"Reserve #{i + 1} (geen shortlist-kandidaat)",
                     "Pick(s)": "Verdubbelaar",
                     "Kans": "50%",
                     "Odd": 2.00
@@ -808,11 +830,13 @@ else:
 
         branches = build_branching_tree_with_picks(
             step_picks=step_picks_list,
+            target_doubles=target_doubles,
             base_stake=base_stake,
             skim_threshold=skim_threshold,
             skim_amount=skim_amount,
             skim_mode=skim_mode,
-            failing_pick_num=failing_pick_num,
+            failing_branch_id=failing_branch_id,
+            failing_step_num=failing_step_num,
             max_branches=6
         )
 
@@ -827,7 +851,6 @@ else:
         m4.metric("Totaal Afgeroomd", f"€{total_skimmed:.2f}")
 
         st.markdown("---")
-        st.subheader("🌿 Visuele Stamboom met Pick-Nummers, Odds & Misluk-Status")
-        dot_source = render_tree_graphviz_with_picks(branches, failing_pick_num=failing_pick_num)
+        st.subheader("🌿 Visuele Stamboom")
+        dot_source = render_tree_graphviz_with_picks(branches)
         st.graphviz_chart(dot_source, use_container_width=True)
-        
